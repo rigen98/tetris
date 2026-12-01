@@ -271,7 +271,13 @@
     '30': [[0,0],[1,0],[-2,0],[1,-2],[-2,1]],
     '03': [[0,0],[-1,0],[2,0],[-1,2],[2,-1]]
   };
-  var LINE_SCORES = [0, 100, 300, 500, 800];
+  // Guideline score tables (multiplied by the level before the clear)
+  var LINE_SCORES = [0, 100, 300, 500, 800];        // single, double, triple, tetris
+  var TSPIN_SCORES = [400, 800, 1200, 1600];          // T-spin with 0..3 lines
+  var TSPIN_MINI_SCORES = [100, 200, 400];            // Mini T-spin with 0..2 lines
+  var PERFECT_SCORES = [0, 800, 1200, 1800, 2000];    // Perfect Clear bonus by lines
+  var PERFECT_B2B_TETRIS = 3200;                      // back-to-back Tetris Perfect Clear
+  var LINE_NAMES = ['', 'SINGLE', 'DOUBLE', 'TRIPLE', 'TETRIS'];
 
   // seconds per row for each level (Tetris guideline curve)
   function gravityFor(level) {
@@ -345,7 +351,10 @@
     lock: function () { tone(120, 0.08, 'triangle', 0.08); },
     hard: function () { tone(90, 0.12, 'triangle', 0.1); },
     hold: function () { tone(330, 0.06, 'sine', 0.06); tone(494, 0.06, 'sine', 0.06, 0.05); },
-    clear: function (n) {
+    spin: function () { tone(660, 0.06, 'sine', 0.06); tone(880, 0.08, 'sine', 0.06, 0.05); },
+    clear: function (n, r) {
+      if (r && r.perfect) { [523, 659, 784, 1047, 1319].forEach(function (f, i) { tone(f, 0.16, 'triangle', 0.07, i * 0.07); }); return; }
+      if (r && r.spin) { [587, 740, 880, 1175].slice(0, n + 1).forEach(function (f, i) { tone(f, 0.12, 'sine', 0.07, i * 0.06); }); return; }
       var notes = n >= 4 ? [523, 659, 784, 1047] : [523, 659, 784].slice(0, Math.max(1, n));
       for (var i = 0; i < notes.length; i++) tone(notes[i], 0.12, 'square', 0.05, i * 0.06);
     },
@@ -357,6 +366,7 @@
   var board, cur, holdType, holdUsed, queue, bag;
   var score, lines, level, startLevel, combo, b2b;
   var dropAcc, lockTimer, lockResets, lowestY;
+  var lastRotate = false, lastKick = -1; // was the last successful action a rotation, and which kick test (0-4) it used
   var state = 'menu'; // menu | playing | paused | clearing | over
   var clearRows = [], clearTimer = 0;
   var popups = [];
@@ -420,6 +430,7 @@
   function spawn(type) {
     cur = makePiece(type);
     dropAcc = 0; lockTimer = 0; lockResets = 0;
+    lastRotate = false; lastKick = -1;
     if (!valid(cur.m, cur.x, cur.y)) { gameOver(); return false; }
     // guideline: drop one row immediately if space allows
     if (valid(cur.m, cur.x, cur.y + 1)) cur.y++;
@@ -438,7 +449,7 @@
   function tryMove(dx) {
     if (state !== 'playing') return false;
     if (valid(cur.m, cur.x + dx, cur.y)) {
-      cur.x += dx; afterSuccessfulMove(); sfx.move(); return true;
+      cur.x += dx; lastRotate = false; afterSuccessfulMove(); sfx.move(); return true;
     }
     return false;
   }
@@ -452,6 +463,7 @@
       var nx = cur.x + kicks[i][0], ny = cur.y - kicks[i][1];
       if (valid(m, nx, ny)) {
         cur.m = m; cur.x = nx; cur.y = ny; cur.rot = to;
+        lastRotate = true; lastKick = i;
         if (cur.y > lowestY) { lowestY = cur.y; lockResets = 0; }
         afterSuccessfulMove(); sfx.rotate();
         return true;
@@ -463,6 +475,7 @@
   function stepDown() { // returns true if moved
     if (valid(cur.m, cur.x, cur.y + 1)) {
       cur.y++;
+      lastRotate = false;
       lockTimer = 0;
       if (cur.y > lowestY) { lowestY = cur.y; lockResets = 0; }
       return true;
@@ -474,6 +487,7 @@
     if (state !== 'playing') return;
     var n = 0;
     while (valid(cur.m, cur.x, cur.y + 1)) { cur.y++; n++; }
+    if (n > 0) lastRotate = false;
     score += n * 2;
     sfx.hard();
     lockPiece();
@@ -488,7 +502,37 @@
     else { holdType = t; spawn(nextType()); }
   }
 
+  // A cell counts as filled for spin checks if it is a wall, the floor, or a locked block.
+  function solidAt(x, y) {
+    if (x < 0 || x >= COLS || y >= ROWS) return true;
+    if (y < 0) return false;
+    return !!board[y][x];
+  }
+
+  // Decide whether the piece about to lock was spun in. Must run before the piece is written to the board.
+  // Returns null, or { type: 'T'|'L'|..., mini: bool }.
+  function detectSpin() {
+    if (!lastRotate || cur.type === 'O') return null;
+    if (cur.type === 'T') {
+      // 3-corner rule around the T's centre (matrix cell 1,1)
+      var cx = cur.x + 1, cy = cur.y + 1;
+      var TL = solidAt(cx - 1, cy - 1), TR = solidAt(cx + 1, cy - 1), BL = solidAt(cx - 1, cy + 1), BR = solidAt(cx + 1, cy + 1);
+      var count = (TL ? 1 : 0) + (TR ? 1 : 0) + (BL ? 1 : 0) + (BR ? 1 : 0);
+      if (count < 3) return null;
+      // the two corners on the side the T points to
+      var front = [[TL, TR], [TR, BR], [BL, BR], [TL, BL]][cur.rot];
+      var full = (front[0] && front[1]) || lastKick === 4; // last SRS kick test always makes it a full T-spin
+      return { type: 'T', mini: !full };
+    }
+    // L, J, S, Z, I: a spin when the piece is stuck (cannot move left, right or up)
+    if (!valid(cur.m, cur.x - 1, cur.y) && !valid(cur.m, cur.x + 1, cur.y) && !valid(cur.m, cur.x, cur.y - 1)) {
+      return { type: cur.type, mini: false };
+    }
+    return null;
+  }
+
   function lockPiece() {
+    var spin = detectSpin();
     var m = cur.m, allHidden = true;
     for (var r = 0; r < m.length; r++) for (var c = 0; c < m.length; c++) {
       if (!m[r][c]) continue;
@@ -505,39 +549,85 @@
       for (var x = 0; x < COLS; x++) if (!board[y][x]) { isFull = false; break; }
       if (isFull) full.push(y);
     }
+    // Perfect Clear: every row that is not being cleared is empty
+    var perfect = false;
     if (full.length) {
-      scoreLines(full.length);
+      perfect = true;
+      for (var py = 0; py < ROWS && perfect; py++) {
+        if (full.indexOf(py) !== -1) continue;
+        for (var px = 0; px < COLS; px++) if (board[py][px]) { perfect = false; break; }
+      }
+    }
+    var result = scoreLock(full.length, spin, perfect);
+    if (full.length) {
       clearRows = full; clearTimer = CLEAR_TIME;
       state = 'clearing';
-      sfx.clear(full.length);
+      sfx.clear(full.length, result);
     } else {
-      combo = -1;
-      sfx.lock();
+      if (spin) sfx.spin(); else sfx.lock();
       spawn(nextType());
     }
   }
 
-  function scoreLines(n) {
-    var lvl = level;
-    var base = LINE_SCORES[n] * lvl;
-    var label = ['', 'SINGLE', 'DOUBLE', 'TRIPLE', 'TETRIS!'][n];
-    if (n === 4) {
-      if (b2b) { base = Math.floor(base * 1.5); label = 'B2B TETRIS!'; }
-      b2b = true;
-    } else b2b = false;
+  // Scores one locked piece. n = lines cleared, spin = detectSpin() result, perfect = board empty after the clear.
+  // Returns a summary (also used by sounds).
+  function scoreLock(n, spin, perfect) {
+    var lvl = level; // points use the level before this clear
+    var isT = spin && spin.type === 'T';
+    var otherSpin = spin && !isT;
+    var points = 0, label = '';
+
+    if (isT) {
+      points = (spin.mini ? TSPIN_MINI_SCORES : TSPIN_SCORES)[n] * lvl;
+      label = (spin.mini ? 'MINI ' : '') + 'T-SPIN' + (n ? ' ' + LINE_NAMES[n] : '');
+    } else {
+      points = LINE_SCORES[n] * lvl;   // L/J/S/Z/I spins score like a normal clear
+      label = otherSpin ? spin.type + '-SPIN' + (n ? ' ' + LINE_NAMES[n] : '') : (n ? LINE_NAMES[n] : '');
+    }
+
+    if (n === 0) {
+      // no lines: combo ends, back-to-back is untouched
+      combo = -1;
+      if (spin) {
+        score += points;
+        pushClearPopup(label, points ? '+' + points : '', isT ? '#e3a6ff' : '#9fe8ff');
+      }
+      return { n: 0, spin: spin, perfect: false, b2b: false };
+    }
+
+    // difficult clears start or continue back-to-back; anything else breaks it
+    var difficult = n === 4 || !!spin || perfect;
+    var b2bBonus = false;
+    if (b2b && (n === 4 || isT)) { points = Math.floor(points * 1.5); b2bBonus = true; }
+    var pcPoints = 0;
+    if (perfect) pcPoints = (n === 4 && b2b ? PERFECT_B2B_TETRIS : PERFECT_SCORES[n]) * lvl;
+    b2b = difficult;
+
     combo++;
     var comboPts = combo > 0 ? 50 * combo * lvl : 0;
-    score += base + comboPts;
-    popups.push({ text: label, sub: '+' + (base + comboPts) + (combo > 0 ? '  COMBO x' + combo : ''), t: 1.2 });
+    var total = points + comboPts + pcPoints;
+    score += total;
+
+    var sub = '+' + total + (combo > 0 ? '   COMBO x' + combo : '');
+    pushClearPopup((b2bBonus ? 'B2B ' : '') + label + (n === 4 && !spin ? '!' : ''), sub,
+      isT ? '#e3a6ff' : otherSpin ? '#9fe8ff' : '#ffffff');
+    if (perfect) popups.push({ text: 'PERFECT CLEAR', sub: '+' + pcPoints, t: 1.8, big: true, color: '#ffd500' });
 
     lines += n;
     var newLevel = Math.min(MAX_LEVEL, Math.max(startLevel, Math.floor(lines / LINES_PER_LEVEL) + 1));
     if (newLevel > level) {
       level = newLevel;
       levelFlash = 1.5;
-      popups.push({ text: level >= MAX_LEVEL ? 'MAX LEVEL!' : 'LEVEL ' + level, sub: '', t: 1.5, big: true });
+      popups.push({ text: level >= MAX_LEVEL ? 'MAX LEVEL!' : 'LEVEL ' + level, sub: '', t: 1.5, big: true, color: '#ffd500' });
       setTimeout(sfx.level, 150);
     }
+    return { n: n, spin: spin, perfect: perfect, b2b: b2bBonus };
+  }
+
+  // one clear label at a time: a new clear replaces the previous clear label
+  function pushClearPopup(text, sub, color) {
+    for (var i = popups.length - 1; i >= 0; i--) if (popups[i].kind === 'clear') popups.splice(i, 1);
+    popups.unshift({ kind: 'clear', text: text, sub: sub, t: 1.4, color: color });
   }
 
   function finishClear() {
@@ -1011,22 +1101,24 @@
     ctx.restore();
 
     // popups (line clear labels)
+    var slotY = by + bh * 0.26;
     for (var p = 0; p < popups.length; p++) {
       var pp = popups[p];
       var alpha = Math.min(1, pp.t / 0.4);
-      var rise = (1.5 - pp.t) * c * 0.8;
+      var rise = Math.max(0, 0.4 - pp.t) * c; // drift up only while fading out
       ctx.globalAlpha = alpha;
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      var py = by + bh * (pp.big ? 0.32 : 0.45) - rise + p * c * 0.2;
-      fitText(pp.text, bw - c, Math.round(c * (pp.big ? 1.3 : 1.0)), '900');
+      var py = slotY - rise;
+      fitText(pp.text, bw - c * 0.6, Math.round(c * (pp.big ? 1.2 : 1.0)), '900');
       ctx.lineWidth = Math.max(2, c * 0.15); ctx.strokeStyle = '#070912'; ctx.strokeText(pp.text, bx + bw / 2, py);
-      ctx.fillStyle = pp.big ? '#ffd500' : '#ffffff'; ctx.fillText(pp.text, bx + bw / 2, py);
+      ctx.fillStyle = pp.color || '#ffffff'; ctx.fillText(pp.text, bx + bw / 2, py);
       if (pp.sub) {
-        fitText(pp.sub, bw - c, Math.round(c * 0.6), '700');
+        fitText(pp.sub, bw - c * 0.6, Math.round(c * 0.6), '700');
         ctx.strokeText(pp.sub, bx + bw / 2, py + c * 0.9);
-        ctx.fillStyle = '#9fe8ff'; ctx.fillText(pp.sub, bx + bw / 2, py + c * 0.9);
+        ctx.fillStyle = '#c9f3ff'; ctx.fillText(pp.sub, bx + bw / 2, py + c * 0.9);
       }
       ctx.globalAlpha = 1;
+      slotY += c * (pp.sub ? 2.1 : 1.5);
     }
 
     // ===== side panel =====

@@ -1,5 +1,5 @@
 // Tetris offline support: keeps the game's files on the device so it runs without internet.
-var CACHE = 'tetris-v2';
+var CACHE = 'tetris-v3';
 var ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', function (event) {
